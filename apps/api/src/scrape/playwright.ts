@@ -1,6 +1,7 @@
 import type { Browser } from 'playwright';
 import { config } from '../config.ts';
 import { scrapedRecords, scrapeRuns } from '../metrics.ts';
+import { renderBusFixtureHtml } from '../routes/fixtures.ts';
 import type { LegQuery, Provider } from '../services/providers.ts';
 import type { Leg } from '../services/types.ts';
 
@@ -99,11 +100,18 @@ export function makeScrapedBusProvider(baseUrl = config.scraperBaseUrl): Provide
         scrapeRuns.inc({ outcome: 'success' });
         return legs;
       } catch {
-        // Fallback: fetch fixture HTML directly from /demo/fixtures/bus if Chromium binary is unavailable
+        // Fallback: fetch fixture HTML directly from /demo/fixtures/bus or render in-process if Chromium/loopback is unavailable
         try {
-          const res = await fetch(url);
-          if (!res.ok) throw new Error(`Fixture HTTP ${res.status}`);
-          const html = await res.text();
+          let html = '';
+          try {
+            const res = await fetch(url);
+            if (res.ok) html = await res.text();
+          } catch {
+            // Loopback server unavailable (e.g. serverless invocation)
+          }
+          if (!html) {
+            html = renderBusFixtureHtml(from, to, date);
+          }
           const legs = parseFixtureHtml(html, from, to);
           scrapedRecords.inc(legs.length);
           scrapeRuns.inc({ outcome: 'success' });

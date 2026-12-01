@@ -42,7 +42,7 @@ export async function ensureTopics(retries = 10, delayMs = 2000) {
       await admin.disconnect().catch(() => {});
       if (attempt >= retries) throw err;
       console.warn(`Redpanda not ready (attempt ${attempt}/${retries}), retrying in ${delayMs}ms...`);
-      await Bun.sleep(delayMs);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
 }
@@ -65,6 +65,10 @@ export async function publishRouteRequest(msg: RouteRequestMessage) {
   // Asynchronous in-process dispatch when Redpanda broker is not configured
   if (localWorkerHandler) {
     const handler = localWorkerHandler;
+    if (process.env.VERCEL === '1') {
+      await handler(msg);
+      return;
+    }
     queueMicrotask(() => {
       handler(msg).catch((err) => console.error('local worker failed', err));
     });

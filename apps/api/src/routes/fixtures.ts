@@ -24,11 +24,10 @@ function seededFloat(seed: number, offset: number): number {
   return x - Math.floor(x);
 }
 
-export const fixtureRoutes = new Elysia().get('/demo/fixtures/bus', ({ query, set }) => {
-  set.headers['content-type'] = 'text/html; charset=utf-8';
-  const from = normalizeCity(String(query.from || '')) || 'Solapur';
-  const to = normalizeCity(String(query.to || '')) || 'Pune';
-  const date = String(query.date || '2026-12-02').replace(/[^0-9-]/g, '').slice(0, 10);
+export function renderBusFixtureHtml(fromInput: string, toInput: string, dateInput: string): string {
+  const from = normalizeCity(fromInput) || 'Solapur';
+  const to = normalizeCity(toInput) || 'Pune';
+  const date = dateInput.replace(/[^0-9-]/g, '').slice(0, 10) || '2026-12-02';
 
   const km = haversineKm(from, to);
   const rows: Array<{ depart: number; duration: number; price: number; co2: number }> = [];
@@ -66,4 +65,13 @@ export const fixtureRoutes = new Elysia().get('/demo/fixtures/bus', ({ query, se
     </table>
   </body>
 </html>`;
+}
+
+export const fixtureRoutes = new Elysia().get('/demo/fixtures/bus', ({ query, set }) => {
+  set.headers['content-type'] = 'text/html; charset=utf-8';
+  return renderBusFixtureHtml(
+    String(query.from || ''),
+    String(query.to || ''),
+    String(query.date || '2026-12-02'),
+  );
 });

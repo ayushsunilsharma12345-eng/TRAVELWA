@@ -1,5 +1,6 @@
 import { solidStart } from '@solidjs/start/config';
 import tailwindcss from '@tailwindcss/vite';
+import { nitro } from 'nitro/vite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { defineConfig } from 'vite';
@@ -11,6 +12,11 @@ export default defineConfig(() => {
     plugins: [
       solidStart({
         ssr: false,
+        middleware: 'src/middleware/api.ts',
+      }),
+      nitro({
+        serverDir: false,
+        preset: process.env.VERCEL ? 'vercel' : undefined,
       }),
       tailwindcss(),
       {
@@ -18,8 +24,8 @@ export default defineConfig(() => {
         apply: 'build',
         closeBundle(error?: Error): void {
           if (error) return;
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
@@ -29,8 +35,8 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '~': path.resolve(__dirname, 'src'),
-        '@': path.resolve(__dirname, '.'),
+        '~': path.resolve(import.meta.dirname, 'src'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     server: {

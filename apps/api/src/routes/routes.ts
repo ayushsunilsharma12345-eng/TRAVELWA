@@ -89,6 +89,13 @@ export const routeRoutes = new Elysia({ prefix: '/api/routes' })
         enqueuedAt: Date.now(),
       });
 
+      if (process.env.VERCEL === '1') {
+        const inlineResult = await loadResult(searchId);
+        if (inlineResult) {
+          return { searchId, status: 'done' as const, cached: false, cacheKey: key, result: inlineResult };
+        }
+      }
+
       return status(202, { searchId, status: 'pending' as const, cached: false, cacheKey: key });
     },
     {
