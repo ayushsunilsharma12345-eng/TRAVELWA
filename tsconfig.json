@@ -4,7 +4,7 @@
     "experimentalDecorators": true,
     "useDefineForClassFields": false,
     "module": "ESNext",
-    "types": ["vite/client"],
+    "types": ["vite/client", "@solidjs/start/env", "bun"],
     "lib": [
       "ES2022",
       "DOM",
@@ -15,8 +15,12 @@
     "isolatedModules": true,
     "moduleDetection": "force",
     "allowJs": true,
-    "jsx": "react-jsx",
+    "jsx": "preserve",
+    "jsxImportSource": "solid-js",
     "paths": {
+      "~/*": [
+        "./src/*"
+      ],
       "@/*": [
         "./*"
       ]
@@ -24,5 +28,5 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "exclude": ["dist"]
+  "exclude": ["dist", ".output", ".vinxi"]
 }

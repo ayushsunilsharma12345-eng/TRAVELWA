@@ -1,16 +1,10 @@
-import type { Leg, RouteHighlights, RouteOption, Weights } from './types';
+import type { Leg, RouteOption, Weights } from './types.ts';
 
-export const DEFAULT_WEIGHTS: Weights = {
-  time: 0.4,
-  cost: 0.35,
-  co2: 0.15,
-  transfers: 0.1,
-};
-
+export const DEFAULT_WEIGHTS: Weights = { time: 0.4, cost: 0.35, co2: 0.15, transfers: 0.1 };
 export const MIN_LAYOVER_MIN = 45;
 export const MAX_WAIT_MIN = 600;
 
-export type RawOption = Omit<RouteOption, 'score' | 'pareto'>;
+type RawOption = Omit<RouteOption, 'score' | 'pareto'>;
 
 const sig = (legs: Leg[]) =>
   legs.map((l) => `${l.provider}:${l.from}>${l.to}@${l.departMin}`).join('|');
@@ -26,7 +20,6 @@ export function directOptions(legs: Leg[]): RawOption[] {
   }));
 }
 
-/** Combine first/second legs through a hub, enforcing a minimum layover and a maximum wait. */
 export function connectingOptions(first: Leg[], second: Leg[]): RawOption[] {
   const out: RawOption[] = [];
   for (const a of first) {
@@ -48,26 +41,15 @@ export function connectingOptions(first: Leg[], second: Leg[]): RawOption[] {
   return out;
 }
 
-/** a dominates b when a is no worse on every objective and strictly better on at least one. */
 export function dominates(a: RawOption, b: RawOption): boolean {
-  const le =
-    a.totalMin <= b.totalMin &&
-    a.totalPriceInr <= b.totalPriceInr &&
-    a.totalCo2Kg <= b.totalCo2Kg;
-  const lt =
-    a.totalMin < b.totalMin ||
-    a.totalPriceInr < b.totalPriceInr ||
-    a.totalCo2Kg < b.totalCo2Kg;
+  const le = a.totalMin <= b.totalMin && a.totalPriceInr <= b.totalPriceInr && a.totalCo2Kg <= b.totalCo2Kg;
+  const lt = a.totalMin < b.totalMin || a.totalPriceInr < b.totalPriceInr || a.totalCo2Kg < b.totalCo2Kg;
   return le && lt;
 }
 
-export function paretoSet(options: RawOption[]): Set<string> {
-  // Sort by time, price, then CO2 so any dominating option always precedes dominated ones.
+function paretoSet(options: RawOption[]): Set<string> {
   const sorted = [...options].sort(
-    (x, y) =>
-      x.totalMin - y.totalMin ||
-      x.totalPriceInr - y.totalPriceInr ||
-      x.totalCo2Kg - y.totalCo2Kg,
+    (x, y) => x.totalMin - y.totalMin || x.totalPriceInr - y.totalPriceInr || x.totalCo2Kg - y.totalCo2Kg,
   );
   const front: RawOption[] = [];
   for (const o of sorted) {
@@ -76,13 +58,9 @@ export function paretoSet(options: RawOption[]): Set<string> {
   return new Set(front.map((f) => f.id));
 }
 
-const norm = (v: number, min: number, max: number) =>
-  max === min ? 0 : (v - min) / (max - min);
+const norm = (v: number, min: number, max: number) => (max === min ? 0 : (v - min) / (max - min));
 
-export function scoreAllOptions(
-  options: RawOption[],
-  weights: Weights = DEFAULT_WEIGHTS,
-): RouteOption[] {
+export function scoreAllOptions(options: RawOption[], weights: Weights = DEFAULT_WEIGHTS): RouteOption[] {
   if (options.length === 0) return [];
   const seen = new Set<string>();
   const unique = options.filter((o) => (seen.has(o.id) ? false : (seen.add(o.id), true)));
@@ -106,27 +84,14 @@ export function scoreAllOptions(
           weights.co2 * norm(o.totalCo2Kg, cMin, cMax) +
           weights.transfers * o.transfers) /
         sum;
-      return {
-        ...o,
-        score: Math.round((1 - Math.min(1, penalty)) * 1000) / 10,
-        pareto: pareto.has(o.id),
-      };
+      return { ...o, score: Math.round((1 - Math.min(1, penalty)) * 1000) / 10, pareto: pareto.has(o.id) };
     })
     .sort((a, b) => b.score - a.score);
 }
 
-export function rankOptions(
-  options: RawOption[],
-  weights: Weights = DEFAULT_WEIGHTS,
-  topN = 10,
-): RouteOption[] {
-  return scoreAllOptions(options, weights).slice(0, topN);
-}
-
-export function highlights(options: RouteOption[]): RouteHighlights {
+export function highlights(options: RouteOption[]) {
   if (options.length === 0) return {};
-  const by = (f: (o: RouteOption) => number) =>
-    options.reduce((best, o) => (f(o) < f(best) ? o : best)).id;
+  const by = (f: (o: RouteOption) => number) => options.reduce((best, o) => (f(o) < f(best) ? o : best)).id;
   return {
     fastest: by((o) => o.totalMin),
     cheapest: by((o) => o.totalPriceInr),

@@ -1,44 +1,54 @@
+import { solidStart } from '@solidjs/start/config';
 import tailwindcss from '@tailwindcss/vite';
-import react from '@vitejs/plugin-react';
-import fs from 'fs';
-import path from 'path';
-import {defineConfig} from 'vite';
+import fs from 'node:fs';
+import path from 'node:path';
+import { defineConfig } from 'vite';
+
+const API_TARGET = process.env.API_INTERNAL_URL || 'http://127.0.0.1:3001';
 
 export default defineConfig(() => {
   return {
     plugins: [
-      react(),
+      solidStart({
+        ssr: false,
+      }),
       tailwindcss(),
-      // Copies src/assets into dist/ so root-relative URLs like
-      // "/src/assets/images/..." (e.g. generate_image output) still resolve
-      // in production builds. Do not remove.
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build',
         closeBundle(error?: Error): void {
-          if (error) {
-            return;
-          }
+          if (error) return;
           const distDir = path.resolve(__dirname, 'dist');
           const srcAssets = path.resolve(__dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
-            fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+            fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
           }
         },
       },
     ],
     resolve: {
       alias: {
+        '~': path.resolve(__dirname, 'src'),
         '@': path.resolve(__dirname, '.'),
       },
     },
     server: {
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modify—file watching is disabled to prevent flickering during agent edits.
+      port: 3000,
+      host: '0.0.0.0',
       hmr: process.env.DISABLE_HMR !== 'true',
-      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      proxy: {
+        '/api': { target: API_TARGET, changeOrigin: true },
+        '/auth': { target: API_TARGET, changeOrigin: true },
+        '/routes/': { target: API_TARGET, changeOrigin: true },
+        '/admin': { target: API_TARGET, changeOrigin: true },
+        '/demo': { target: API_TARGET, changeOrigin: true },
+        '/health': { target: API_TARGET, changeOrigin: true },
+        '/metrics': { target: API_TARGET, changeOrigin: true },
+        '/providers': { target: API_TARGET, changeOrigin: true },
+        '/ws': { target: API_TARGET, ws: true, changeOrigin: true },
+      },
     },
   };
 });
