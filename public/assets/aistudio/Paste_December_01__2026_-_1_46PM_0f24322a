@@ -1,0 +1,1275 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ ! -f "package.json" ] || [ ! -d "apps/api" ] || [ ! -d "apps/web" ]; then
+  echo "Error: run this script from inside the ai-travel-intelligence/ directory." >&2
+  exit 1
+fi
+
+mkdir -p bench/k6 bench/results .github/workflows scripts
+
+# 1. Fix Elysia 1.4 status() reporting & unmatched 404 timing in apps/api/src/index.ts
+cat << 'EOF' > apps/api/src/index.ts
+import { Elysia } from "elysia";
+import { cors } from "@elysiajs/cors";
+import { sql } from "drizzle-orm";
+import { config } from "./config.ts";
+import { db } from "./db/client.ts";
+import { ensureTopics, connectProducer } from "./kafka.ts";
+import { httpDuration, httpTotal, registry } from "./metrics.ts";
+import { redis } from "./redis.ts";
+import { adminRoutes } from "./routes/admin.ts";
+import { authRoutes } from "./routes/auth.ts";
+import { fixtureRoutes } from "./routes/fixtures.ts";
+import { routeRoutes, routeSocket } from "./routes/routes.ts";
+import { getProviders } from "./services/registry.ts";
+
+await ensureTopics();
+await connectProducer();
+
+const reqStart = new WeakMap<Request, number>();
+
+const app = new Elysia()
+  .use(cors({ origin: config.webUrl, allowedHeaders: ["Content-Type", "Authorization"] }))
+
+  // ---- request metrics (latency histogram + counters) feeding Prometheus/Grafana ----
+  .onRequest(({ request }) => {
+    reqStart.set(request, performance.now());
+  })
+  .onAfterResponse({ as: "global" }, ({ request, set, route, responseValue }) => {
+    if (route === "/metrics") return;
+    const customStatus =
+      (responseValue as { code?: number } | undefined)?.code ??
+      (responseValue instanceof Response ? responseValue.status : undefined);
+    const code = customStatus ?? set.status ?? 200;
+    const labels = { method: request.method, route: route || "unmatched", status: String(code) };
+    const startedAt = reqStart.get(request);
+    httpTotal.inc(labels);
+    if (startedAt !== undefined) {
+      httpDuration.observe(labels, (performance.now() - startedAt) / 1000);
+    }
+  })
+
+  .get("/health", async () => {
+    const [pg, rd] = await Promise.allSettled([db.execute(sql`select 1`), redis.ping()]);
+    return { ok: pg.status === "fulfilled" && rd.status === "fulfilled", postgres: pg.status, dragonfly: rd.status };
+  })
+  .get("/metrics", async ({ set }) => {
+    set.headers["content-type"] = registry.contentType;
+    return registry.metrics();
+  })
+  .get("/providers", async () => ({
+    providers: (await getProviders()).map((p) => ({ name: p.name, mode: p.mode, source: p.source })),
+  }))
+  .use(authRoutes)
+  .use(routeRoutes)
+  .use(routeSocket)
+  .use(adminRoutes)
+  .use(fixtureRoutes)
+  .listen(config.port);
+
+console.log(`API listening on http://localhost:${app.server?.port}`);
+export type App = typeof app;
+EOF
+
+# 2. Fix failure notification & pending gauge floor in apps/api/src/worker.ts
+cat << 'EOF' > apps/api/src/worker.ts
+/**
+ * Redpanda consumer: pulls route requests, queries providers, ranks options, caches the result in
+ * Dragonfly, persists it to Postgres (Neon) and announces completion over Dragonfly pub/sub.
+ *   bun src/worker.ts
+ */
+import { eq } from "drizzle-orm";
+import { CHANNELS, config, TOPICS } from "./config.ts";
+import { getCachedRoute, setCachedRoute, storeResult } from "./cache.ts";
+import { db, schema } from "./db/client.ts";
+import { ensureTopics, kafka, type RouteRequestMessage } from "./kafka.ts";
+import { computeDuration, PENDING_KEY, registry } from "./metrics.ts";
+import { redis } from "./redis.ts";
+import { getProviders } from "./services/registry.ts";
+import { computeRoutes } from "./services/search.ts";
+
+async function handle(msg: RouteRequestMessage) {
+  const stop = computeDuration.startTimer();
+  try {
+    // Another worker may already have computed it (internal re-check, not counted as a user-facing hit).
+    let result = await getCachedRoute(msg.cacheKey, false);
+    if (!result) {
+      result = await computeRoutes(msg.query, await getProviders(), msg.weights);
+      await setCachedRoute(msg.cacheKey, result, config.routeCacheTtl);
+    }
+    await storeResult(msg.searchId, result);
+
+    await db.insert(schema.routeResults).values({ searchId: msg.searchId, payload: result });
+    await db
+      .update(schema.searches)
+      .set({ status: "done", computeMs: Date.now() - msg.enqueuedAt, completedAt: new Date() })
+      .where(eq(schema.searches.id, msg.searchId));
+
+    await redis.publish(CHANNELS.routeDone, JSON.stringify({ searchId: msg.searchId, status: "done" }));
+  } catch (err) {
+    console.error("route computation failed", msg.searchId, err);
+    await db.update(schema.searches).set({ status: "failed" }).where(eq(schema.searches.id, msg.searchId));
+    await redis.publish(CHANNELS.routeDone, JSON.stringify({ searchId: msg.searchId, status: "failed" }));
+  } finally {
+    stop();
+    const left = await redis.decr(PENDING_KEY);
+    if (left < 0) await redis.set(PENDING_KEY, 0);
+  }
+}
+
+async function main() {
+  await ensureTopics();
+  const consumer = kafka.consumer({ groupId: "route-workers" });
+  await consumer.connect();
+  await consumer.subscribe({ topic: TOPICS.routeRequests, fromBeginning: false });
+
+  // Parallel handling across partitions; run several worker processes to scale out further.
+  await consumer.run({
+    partitionsConsumedConcurrently: 6,
+    eachMessage: async ({ message }) => {
+      if (!message.value) return;
+      await handle(JSON.parse(message.value.toString()) as RouteRequestMessage);
+    },
+  });
+
+  Bun.serve({
+    port: config.workerMetricsPort,
+    fetch: async (req) =>
+      new URL(req.url).pathname === "/metrics"
+        ? new Response(await registry.metrics(), { headers: { "content-type": registry.contentType } })
+        : new Response("worker ok"),
+  });
+  console.log(`worker consuming ${TOPICS.routeRequests}; metrics on :${config.workerMetricsPort}`);
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+EOF
+
+# 3. Fix UUID validation, WS race condition, failed status push, ws_connections gauge, and JSON.stringify in apps/api/src/routes/routes.ts
+cat << 'EOF' > apps/api/src/routes/routes.ts
+import { Elysia, t } from "elysia";
+import { eq } from "drizzle-orm";
+import { db, schema } from "../db/client.ts";
+import { CHANNELS } from "../config.ts";
+import { authPlugin } from "../auth/rbac.ts";
+import { getCachedRoute, loadResult, routeCacheKey, storeResult } from "../cache.ts";
+import { publishRouteRequest } from "../kafka.ts";
+import { PENDING_KEY, wsConnections } from "../metrics.ts";
+import { newSubscriber, redis } from "../redis.ts";
+import { CITIES, normalizeCity } from "../services/cities.ts";
+import { DEFAULT_WEIGHTS } from "../services/optimizer.ts";
+import type { RouteResult } from "../services/types.ts";
+
+const weightsSchema = t.Object({
+  time: t.Number({ minimum: 0, maximum: 1 }),
+  cost: t.Number({ minimum: 0, maximum: 1 }),
+  co2: t.Number({ minimum: 0, maximum: 1 }),
+  transfers: t.Number({ minimum: 0, maximum: 1 }),
+});
+
+export const routeRoutes = new Elysia({ prefix: "/routes" })
+  .use(authPlugin)
+  .onBeforeHandle(({ user, status }) => {
+    if (!user) return status(401, { error: "Authentication required" });
+  })
+
+  .get("/cities", () => ({ cities: Object.values(CITIES).map((c) => c.name) }))
+
+  /**
+   * Cache hit  -> 200 with the full result immediately.
+   * Cache miss -> 202 + searchId; the work is published to Redpanda and the result arrives via
+   *               WebSocket (/ws/routes/:id) or by polling GET /routes/:id.
+   */
+  .post(
+    "/search",
+    async ({ body, user, status }) => {
+      const origin = normalizeCity(body.origin);
+      const destination = normalizeCity(body.destination);
+      if (!origin || !destination)
+        return status(400, { error: "Unknown city", supported: Object.keys(CITIES) });
+      if (origin === destination) return status(400, { error: "Origin and destination must differ" });
+
+      const weights = body.weights ?? DEFAULT_WEIGHTS;
+      const query = { origin, destination, date: body.date };
+      const key = routeCacheKey(query, weights);
+      const searchId = crypto.randomUUID();
+
+      const cached = await getCachedRoute(key);
+      if (cached) {
+        await db.insert(schema.searches).values({
+          id: searchId, userId: user!.id, origin, destination, date: body.date, prefs: weights,
+          status: "done", computeMs: 0, cacheKey: key, completedAt: new Date(),
+        });
+        await storeResult(searchId, cached);
+        return { searchId, status: "done" as const, cached: true, result: cached };
+      }
+
+      await db.insert(schema.searches).values({
+        id: searchId, userId: user!.id, origin, destination, date: body.date, prefs: weights, cacheKey: key,
+      });
+      await redis.incr(PENDING_KEY);
+      await publishRouteRequest({ searchId, query, weights, cacheKey: key, enqueuedAt: Date.now() });
+      return status(202, { searchId, status: "pending" as const, cached: false });
+    },
+    {
+      body: t.Object({
+        origin: t.String({ minLength: 2 }),
+        destination: t.String({ minLength: 2 }),
+        date: t.String({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" }),
+        weights: t.Optional(weightsSchema),
+      }),
+    },
+  )
+
+  .get(
+    "/:id",
+    async ({ params, user, status }) => {
+      const row = await db.query.searches.findFirst({ where: eq(schema.searches.id, params.id) });
+      if (!row) return status(404, { error: "Search not found" });
+      if (row.userId !== user!.id && user!.role !== "admin") return status(403, { error: "Not your search" });
+
+      if (row.status === "failed") return { searchId: row.id, status: "failed" as const };
+      const result: RouteResult | null = await loadResult(row.id);
+      if (result) return { searchId: row.id, status: "done" as const, result };
+      if (row.status === "done") {
+        const stored = await db.query.routeResults.findFirst({ where: eq(schema.routeResults.searchId, row.id) });
+        if (stored) return { searchId: row.id, status: "done" as const, result: stored.payload as RouteResult };
+      }
+      return { searchId: row.id, status: "pending" as const };
+    },
+    { params: t.Object({ id: t.String({ format: "uuid" }) }) },
+  );
+
+// ---------------------------------------------------------------------------------------------
+// WebSocket push: the worker publishes {searchId, status} on Dragonfly pub/sub when ready.
+// ---------------------------------------------------------------------------------------------
+type Sock = { id: string; send: (data: string) => unknown };
+const sockets = new Map<string, Map<string, Sock>>(); // searchId -> (wsId -> socket)
+const authedSockets = new Set<string>();
+
+let subscribed = false;
+function ensureSubscriber() {
+  if (subscribed) return;
+  subscribed = true;
+  const sub = newSubscriber();
+  sub.subscribe(CHANNELS.routeDone);
+  sub.on("message", async (_channel, payload) => {
+    const { searchId, status } = JSON.parse(payload) as { searchId: string; status?: "done" | "failed" };
+    const group = sockets.get(searchId);
+    if (!group) return;
+
+    if (status === "failed") {
+      const msg = JSON.stringify({ searchId, status: "failed" });
+      for (const s of group.values()) s.send(msg);
+      sockets.delete(searchId);
+      return;
+    }
+
+    const result = await loadResult(searchId);
+    if (!result) return;
+    const msg = JSON.stringify({ searchId, status: "done", result });
+    for (const s of group.values()) s.send(msg);
+    sockets.delete(searchId);
+  });
+}
+
+export const routeSocket = new Elysia()
+  .use(authPlugin)
+  .ws("/ws/routes/:id", {
+    // Browsers cannot set an Authorization header on a WebSocket, so the JWT travels in the query string.
+    params: t.Object({ id: t.String({ format: "uuid" }) }),
+    query: t.Object({ token: t.String() }),
+    async open(ws) {
+      const payload = await ws.data.jwt.verify(ws.data.query.token);
+      if (!payload) {
+        ws.send(JSON.stringify({ error: "Unauthorized" }));
+        ws.close();
+        return;
+      }
+      ensureSubscriber();
+      authedSockets.add(ws.id);
+      wsConnections.inc();
+
+      const searchId = ws.data.params.id;
+      if (!sockets.has(searchId)) sockets.set(searchId, new Map());
+      sockets.get(searchId)!.set(ws.id, ws as unknown as Sock);
+
+      const existing = await loadResult(searchId); // result may already be there (cache hit / fast worker)
+      if (existing) {
+        ws.send(JSON.stringify({ searchId, status: "done", result: existing }));
+        const g = sockets.get(searchId);
+        g?.delete(ws.id);
+        if (g?.size === 0) sockets.delete(searchId);
+        return;
+      }
+
+      const row = await db.query.searches.findFirst({ where: eq(schema.searches.id, searchId) });
+      if (row?.status === "failed") {
+        ws.send(JSON.stringify({ searchId, status: "failed" }));
+        const g = sockets.get(searchId);
+        g?.delete(ws.id);
+        if (g?.size === 0) sockets.delete(searchId);
+      }
+    },
+    close(ws) {
+      if (authedSockets.delete(ws.id)) wsConnections.dec();
+      const g = sockets.get(ws.data.params.id);
+      if (g) {
+        g.delete(ws.id);
+        if (g.size === 0) sockets.delete(ws.data.params.id);
+      }
+    },
+  });
+EOF
+
+# 4. Fix Pareto tie-breaking sort in apps/api/src/services/optimizer.ts
+cat << 'EOF' > apps/api/src/services/optimizer.ts
+import type { Leg, RouteOption, Weights } from "./types.ts";
+
+export const DEFAULT_WEIGHTS: Weights = { time: 0.4, cost: 0.35, co2: 0.15, transfers: 0.1 };
+
+export const MIN_LAYOVER_MIN = 45;
+export const MAX_WAIT_MIN = 600;
+
+type RawOption = Omit<RouteOption, "score" | "pareto">;
+
+const sig = (legs: Leg[]) =>
+  legs.map((l) => `${l.provider}:${l.from}>${l.to}@${l.departMin}`).join("|");
+
+export function directOptions(legs: Leg[]): RawOption[] {
+  return legs.map((l) => ({
+    id: sig([l]),
+    legs: [l],
+    totalMin: l.durationMin,
+    totalPriceInr: l.priceInr,
+    totalCo2Kg: l.co2Kg,
+    transfers: 0,
+  }));
+}
+
+/** Combine first/second legs through a hub, enforcing a minimum layover and a maximum wait. */
+export function connectingOptions(first: Leg[], second: Leg[]): RawOption[] {
+  const out: RawOption[] = [];
+  for (const a of first) {
+    const arrival = a.departMin + a.durationMin;
+    for (const b of second) {
+      let wait = (((b.departMin - arrival) % 1440) + 1440) % 1440;
+      if (wait < MIN_LAYOVER_MIN) wait += 1440; // would have to catch the next day's departure
+      if (wait > MAX_WAIT_MIN) continue; // ...which is too long a wait, so the connection is dropped
+      out.push({
+        id: sig([a, b]),
+        legs: [a, b],
+        totalMin: a.durationMin + wait + b.durationMin,
+        totalPriceInr: a.priceInr + b.priceInr,
+        totalCo2Kg: Math.round((a.co2Kg + b.co2Kg) * 10) / 10,
+        transfers: 1,
+      });
+    }
+  }
+  return out;
+}
+
+/** a dominates b when a is no worse on every objective and strictly better on at least one. */
+export function dominates(a: RawOption, b: RawOption): boolean {
+  const le = a.totalMin <= b.totalMin && a.totalPriceInr <= b.totalPriceInr && a.totalCo2Kg <= b.totalCo2Kg;
+  const lt = a.totalMin < b.totalMin || a.totalPriceInr < b.totalPriceInr || a.totalCo2Kg < b.totalCo2Kg;
+  return le && lt;
+}
+
+function paretoSet(options: RawOption[]): Set<string> {
+  // Sort by time, price, then CO2 so any dominating option always precedes dominated ones.
+  const sorted = [...options].sort(
+    (x, y) => x.totalMin - y.totalMin || x.totalPriceInr - y.totalPriceInr || x.totalCo2Kg - y.totalCo2Kg,
+  );
+  const front: RawOption[] = [];
+  for (const o of sorted) {
+    if (!front.some((f) => dominates(f, o))) front.push(o);
+  }
+  return new Set(front.map((f) => f.id));
+}
+
+const norm = (v: number, min: number, max: number) => (max === min ? 0 : (v - min) / (max - min));
+
+export function rankOptions(options: RawOption[], weights: Weights = DEFAULT_WEIGHTS, topN = 10): RouteOption[] {
+  if (options.length === 0) return [];
+  const seen = new Set<string>();
+  const unique = options.filter((o) => (seen.has(o.id) ? false : (seen.add(o.id), true)));
+
+  const range = (f: (o: RawOption) => number) => {
+    const vals = unique.map(f);
+    return [Math.min(...vals), Math.max(...vals)] as const;
+  };
+  const [tMin, tMax] = range((o) => o.totalMin);
+  const [pMin, pMax] = range((o) => o.totalPriceInr);
+  const [cMin, cMax] = range((o) => o.totalCo2Kg);
+
+  const sum = weights.time + weights.cost + weights.co2 + weights.transfers || 1;
+  const pareto = paretoSet(unique);
+
+  return unique
+    .map((o): RouteOption => {
+      const penalty =
+        (weights.time * norm(o.totalMin, tMin, tMax) +
+          weights.cost * norm(o.totalPriceInr, pMin, pMax) +
+          weights.co2 * norm(o.totalCo2Kg, cMin, cMax) +
+          weights.transfers * o.transfers) /
+        sum;
+      return { ...o, score: Math.round((1 - Math.min(1, penalty)) * 1000) / 10, pareto: pareto.has(o.id) };
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, topN);
+}
+
+export function highlights(options: RouteOption[]) {
+  if (options.length === 0) return {};
+  const by = (f: (o: RouteOption) => number) => options.reduce((best, o) => (f(o) < f(best) ? o : best)).id;
+  return {
+    fastest: by((o) => o.totalMin),
+    cheapest: by((o) => o.totalPriceInr),
+    greenest: by((o) => o.totalCo2Kg),
+  };
+}
+EOF
+
+# 5. Fix deterministic cache key in apps/api/src/cache.ts
+cat << 'EOF' > apps/api/src/cache.ts
+import { createHash } from "node:crypto";
+import { config } from "./config.ts";
+import { cacheHits, cacheMisses } from "./metrics.ts";
+import { redis } from "./redis.ts";
+import type { RouteResult, SearchQuery, Weights } from "./services/types.ts";
+
+export const routeCacheKey = (q: SearchQuery, w: Weights) =>
+  "route:" +
+  createHash("sha1")
+    .update(JSON.stringify([q.origin, q.destination, q.date, w.time, w.cost, w.co2, w.transfers]))
+    .digest("hex");
+
+/**
+ * Look up a computed result in Dragonfly. Counts hits/misses for the cache-hit-rate metric
+ * (`track=false` for internal re-checks that are not user-facing lookups).
+ */
+export async function getCachedRoute(key: string, track = true): Promise<RouteResult | null> {
+  if (config.disableCache) {
+    if (track) cacheMisses.inc();
+    return null;
+  }
+  const raw = await redis.get(key);
+  if (raw) {
+    if (track) cacheHits.inc();
+    return JSON.parse(raw) as RouteResult;
+  }
+  if (track) cacheMisses.inc();
+  return null;
+}
+
+export const setCachedRoute = (key: string, value: RouteResult, ttlSeconds: number) =>
+  config.disableCache ? Promise.resolve(null) : redis.set(key, JSON.stringify(value), "EX", ttlSeconds);
+
+/** Per-search result store so clients can poll / receive it over WebSocket by searchId. */
+export const resultKey = (searchId: string) => `result:${searchId}`;
+export const storeResult = (searchId: string, value: RouteResult) =>
+  redis.set(resultKey(searchId), JSON.stringify(value), "EX", 3600);
+export async function loadResult(searchId: string): Promise<RouteResult | null> {
+  const raw = await redis.get(resultKey(searchId));
+  return raw ? (JSON.parse(raw) as RouteResult) : null;
+}
+EOF
+
+# 6. Fix Redpanda startup retry in apps/api/src/kafka.ts
+cat << 'EOF' > apps/api/src/kafka.ts
+import { Kafka, logLevel } from "kafkajs";
+import { config, TOPICS } from "./config.ts";
+import type { SearchQuery, Weights } from "./services/types.ts";
+
+// Redpanda is Kafka-API compatible, so kafkajs works unchanged.
+export const kafka = new Kafka({ clientId: "travel-intelligence", brokers: config.kafkaBrokers, logLevel: logLevel.WARN });
+
+export interface RouteRequestMessage {
+  searchId: string;
+  query: SearchQuery;
+  weights: Weights;
+  cacheKey: string;
+  enqueuedAt: number;
+}
+
+export async function ensureTopics(retries = 10, delayMs = 2000) {
+  for (let attempt = 1; ; attempt++) {
+    const admin = kafka.admin();
+    try {
+      await admin.connect();
+      await admin.createTopics({
+        waitForLeaders: true,
+        topics: [{ topic: TOPICS.routeRequests, numPartitions: 6, replicationFactor: 1 }],
+      });
+      await admin.disconnect();
+      return;
+    } catch (err) {
+      await admin.disconnect().catch(() => {});
+      if (attempt >= retries) throw err;
+      console.warn(`Redpanda not ready (attempt ${attempt}/${retries}), retrying in ${delayMs}ms...`);
+      await Bun.sleep(delayMs);
+    }
+  }
+}
+
+export const producer = kafka.producer();
+let producerReady: Promise<void> | null = null;
+export const connectProducer = () => (producerReady ??= producer.connect());
+
+export async function publishRouteRequest(msg: RouteRequestMessage) {
+  await connectProducer();
+  await producer.send({
+    topic: TOPICS.routeRequests,
+    // Same query -> same key -> same partition, which keeps duplicate work together.
+    messages: [{ key: msg.cacheKey, value: JSON.stringify(msg) }],
+  });
+}
+EOF
+
+# 7. Fix Playwright poisoned browserPromise in apps/api/src/scrape/playwright.ts
+cat << 'EOF' > apps/api/src/scrape/playwright.ts
+import type { Browser } from "playwright";
+import { config } from "../config.ts";
+import { scrapedRecords, scrapeRuns } from "../metrics.ts";
+import type { LegQuery, Provider } from "../services/providers.ts";
+import type { Leg } from "../services/types.ts";
+
+let browserPromise: Promise<Browser> | null = null;
+async function getBrowser() {
+  if (!browserPromise) {
+    const { chromium } = await import("playwright");
+    browserPromise = chromium.launch({ headless: true }).catch((err) => {
+      browserPromise = null;
+      throw err;
+    });
+  }
+  return browserPromise;
+}
+
+export async function closeBrowser() {
+  if (browserPromise) await (await browserPromise).close();
+  browserPromise = null;
+}
+
+/**
+ * Scrapes the bus timetable page served by this project's own fixture route (/demo/fixtures/bus).
+ * To scrape a real site, point `baseUrl`/selectors at it and make sure its terms of service allow it.
+ */
+export function makeScrapedBusProvider(baseUrl = config.scraperBaseUrl): Provider {
+  return {
+    name: "ScrapeBus",
+    mode: "bus",
+    source: "scraped",
+    directOnly: true,
+    async search({ from, to, date }: LegQuery): Promise<Leg[]> {
+      let context;
+      try {
+        const browser = await getBrowser();
+        context = await browser.newContext();
+        const page = await context.newPage();
+        const url = `${baseUrl}/demo/fixtures/bus?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&date=${date}`;
+        await page.goto(url, { waitUntil: "domcontentloaded", timeout: 5000 });
+        await page.waitForSelector("table#trips tbody tr", { timeout: 3000 });
+
+        const rows = await page.$$eval("table#trips tbody tr", (trs) =>
+          trs.map((tr) => ({
+            depart: Number(tr.getAttribute("data-depart")),
+            duration: Number(tr.getAttribute("data-duration")),
+            price: Number(tr.getAttribute("data-price")),
+            co2: Number(tr.getAttribute("data-co2")),
+          })),
+        );
+        const legs: Leg[] = rows
+          .filter((r) => [r.depart, r.duration, r.price].every(Number.isFinite))
+          .map((r) => ({
+            provider: "ScrapeBus",
+            mode: "bus" as const,
+            from,
+            to,
+            departMin: r.depart,
+            durationMin: r.duration,
+            priceInr: r.price,
+            co2Kg: r.co2,
+            source: "scraped" as const,
+          }));
+        scrapedRecords.inc(legs.length);
+        scrapeRuns.inc({ outcome: "success" });
+        return legs;
+      } catch (err) {
+        scrapeRuns.inc({ outcome: "failure" });
+        throw err;
+      } finally {
+        await context?.close();
+      }
+    },
+  };
+}
+EOF
+
+# 8. Fix drizzle-kit .env loading via Bun in apps/api/package.json
+cat << 'EOF' > apps/api/package.json
+{
+  "name": "@travel/api",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "bun --watch src/index.ts",
+    "dev:worker": "bun --watch src/worker.ts",
+    "start": "bun src/index.ts",
+    "start:worker": "bun src/worker.ts",
+    "db:push": "bun --bun drizzle-kit push",
+    "db:studio": "bun --bun drizzle-kit studio",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@elysiajs/cors": "^1.4.0",
+    "@elysiajs/jwt": "^1.4.0",
+    "drizzle-orm": "^0.45.0",
+    "elysia": "^1.4.0",
+    "ioredis": "^5.4.1",
+    "kafkajs": "^2.2.4",
+    "playwright": "^1.50.0",
+    "postgres": "^3.4.5",
+    "prom-client": "^15.1.3"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "drizzle-kit": "^0.31.0",
+    "typescript": "^5.6.0"
+  }
+}
+EOF
+
+# 9. Fix SolidJS <select> initial selection & WS failed handling in apps/web/src/routes/index.tsx
+cat << 'EOF' > apps/web/src/routes/index.tsx
+import { A } from "@solidjs/router";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import OptionCard from "~/components/OptionCard";
+import RouteMap3D from "~/components/RouteMap3D";
+import { api } from "~/lib/api";
+import { auth } from "~/lib/auth";
+import type { RouteResult, Weights } from "~/lib/types";
+
+const tomorrow = () => new Date(Date.now() + 864e5).toISOString().slice(0, 10);
+
+/** Resolve a searchId: WebSocket push first, with polling as a safety net. */
+function waitForResult(id: string): Promise<RouteResult> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let ws: WebSocket | undefined;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      ws?.close();
+      clearInterval(poll);
+      clearTimeout(timeout);
+      fn();
+    };
+    try {
+      ws = new WebSocket(api.wsUrl(id));
+      ws.onmessage = (e) => {
+        const m = JSON.parse(e.data as string);
+        if (m.status === "done") finish(() => resolve(m.result));
+        if (m.status === "failed") finish(() => reject(new Error("The search failed on the server")));
+      };
+    } catch { /* fall back to polling */ }
+    const poll = setInterval(async () => {
+      try {
+        const r = await api.result(id);
+        if (r.status === "done") finish(() => resolve(r.result));
+        if (r.status === "failed") finish(() => reject(new Error("The search failed on the server")));
+      } catch { /* keep polling */ }
+    }, 1000);
+    const timeout = setTimeout(() => finish(() => reject(new Error("Timed out waiting for results"))), 30_000);
+  });
+}
+
+export default function Home() {
+  const [cities, setCities] = createSignal<string[]>([]);
+  const [origin, setOrigin] = createSignal("Solapur");
+  const [destination, setDestination] = createSignal("Delhi");
+  const [date, setDate] = createSignal(tomorrow());
+  const [weights, setWeights] = createSignal<Weights>({ time: 0.4, cost: 0.35, co2: 0.15, transfers: 0.1 });
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal("");
+  const [result, setResult] = createSignal<RouteResult | null>(null);
+  const [meta, setMeta] = createSignal<{ ms: number; cached: boolean } | null>(null);
+  const [selectedId, setSelectedId] = createSignal<string | null>(null);
+
+  createEffect(() => {
+    if (auth.token()) api.cities().then((c) => setCities(c.cities)).catch(() => {});
+  });
+
+  const selected = createMemo(() => result()?.options.find((o) => o.id === selectedId()) ?? result()?.options[0] ?? null);
+
+  const badgesFor = (id: string) => {
+    const h = result()?.highlights;
+    const o = result()?.options.find((x) => x.id === id);
+    return [
+      h?.fastest === id ? "Fastest" : "",
+      h?.cheapest === id ? "Cheapest" : "",
+      h?.greenest === id ? "Greenest" : "",
+      o?.pareto ? "Pareto-optimal" : "",
+    ].filter(Boolean);
+  };
+
+  const submit = async (e: Event) => {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    const t0 = performance.now();
+    try {
+      const res = await api.search({ origin: origin(), destination: destination(), date: date(), weights: weights() });
+      const r = res.status === "done" ? res.result : await waitForResult(res.searchId);
+      setResult(r);
+      setSelectedId(r.options[0]?.id ?? null);
+      setMeta({ ms: Math.round(performance.now() - t0), cached: res.status === "done" });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Search failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const select = "rounded-md border border-slate-700 bg-slate-900 px-3 py-2 outline-none focus:border-sky-500";
+  const slider = (key: keyof Weights, label: string) => (
+    <label class="flex flex-col gap-1 text-xs text-slate-400">
+      {label} · {Math.round(weights()[key] * 100)}%
+      <input type="range" min="0" max="100" value={weights()[key] * 100}
+        onInput={(e) => setWeights({ ...weights(), [key]: Number(e.currentTarget.value) / 100 })} />
+    </label>
+  );
+
+  return (
+    <Show
+      when={auth.token()}
+      fallback={
+        <div class="mx-auto max-w-md space-y-3 py-16 text-center">
+          <h1 class="text-3xl font-semibold">Find the best way to travel</h1>
+          <p class="text-slate-400">Compare flights, trains, buses and taxis side by side, ranked by what matters to you.</p>
+          <A href="/login" class="inline-block rounded-md bg-sky-500 px-4 py-2 font-medium text-slate-950">Sign in to start</A>
+        </div>
+      }
+    >
+      <form onSubmit={submit} class="grid gap-3 rounded-lg border border-slate-800 bg-slate-900/50 p-4 md:grid-cols-4">
+        <label class="flex flex-col gap-1 text-xs text-slate-400">From
+          <select class={select} value={origin()} onChange={(e) => setOrigin(e.currentTarget.value)}>
+            <For each={cities()}>{(c) => <option value={c} selected={c === origin()}>{c}</option>}</For>
+          </select>
+        </label>
+        <label class="flex flex-col gap-1 text-xs text-slate-400">To
+          <select class={select} value={destination()} onChange={(e) => setDestination(e.currentTarget.value)}>
+            <For each={cities()}>{(c) => <option value={c} selected={c === destination()}>{c}</option>}</For>
+          </select>
+        </label>
+        <label class="flex flex-col gap-1 text-xs text-slate-400">Date
+          <input type="date" class={select} value={date()} onInput={(e) => setDate(e.currentTarget.value)} />
+        </label>
+        <button disabled={busy()} class="self-end rounded-md bg-sky-500 px-4 py-2 font-medium text-slate-950 hover:bg-sky-400 disabled:opacity-60">
+          {busy() ? "Searching…" : "Compare routes"}
+        </button>
+        <div class="grid grid-cols-2 gap-3 md:col-span-4 md:grid-cols-4">
+          {slider("time", "Speed")}{slider("cost", "Price")}{slider("co2", "Low CO₂")}{slider("transfers", "Fewer transfers")}
+        </div>
+      </form>
+
+      <Show when={error()}><p class="mt-4 text-sm text-red-400">{error()}</p></Show>
+
+      <Show when={result()}>
+        {(r) => (
+          <div class="mt-6 grid gap-6 lg:grid-cols-2">
+            <section class="space-y-3">
+              <p class="text-sm text-slate-400" data-testid="result-meta">
+                {r().options.length} best of {r().stats.optionsGenerated} options from {r().stats.legsEvaluated} legs ·{" "}
+                <Show when={meta()}>
+                  answered in <strong class="text-slate-200">{meta()!.ms} ms</strong> ({meta()!.cached ? "cache hit" : "computed"}) ·{" "}
+                </Show>
+                {r().stats.legsBySource.simulated} simulated / {r().stats.legsBySource.scraped} scraped legs
+              </p>
+              <For each={r().options}>
+                {(o, i) => (
+                  <OptionCard option={o} index={i()} badges={badgesFor(o.id)} selected={selected()?.id === o.id} onSelect={() => setSelectedId(o.id)} />
+                )}
+              </For>
+            </section>
+            <section class="lg:sticky lg:top-4 lg:self-start">
+              <Show when={selected()}>{(o) => <RouteMap3D option={o()} cities={r().cities} />}</Show>
+            </section>
+          </div>
+        )}
+      </Show>
+    </Show>
+  );
+}
+EOF
+
+# 10. Fix WebGL async unmount leak in apps/web/src/components/RouteMap3D.tsx
+cat << 'EOF' > apps/web/src/components/RouteMap3D.tsx
+import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { MODE_COLOR } from "~/lib/format";
+import type { RouteOption } from "~/lib/types";
+
+interface Props {
+  option: RouteOption;
+  cities: Record<string, { lat: number; lon: number }>;
+}
+
+interface Scene3D {
+  rebuild(option: RouteOption, cities: Props["cities"]): void;
+  dispose(): void;
+}
+
+/**
+ * Interactive 3D route preview. Three.js draws city nodes and arcing legs coloured by transport mode;
+ * a GSAP tween drives a marker along the full journey. The render loop publishes a once-per-second FPS
+ * reading to `window.__travelFps` so frame rate can be measured (see bench/fps.ts).
+ */
+export default function RouteMap3D(props: Props) {
+  let host!: HTMLDivElement;
+  const [fps, setFps] = createSignal(0);
+  const [unsupported, setUnsupported] = createSignal(false);
+  let scene3d: Scene3D | undefined;
+  let disposed = false;
+
+  onMount(async () => {
+    const THREE = await import("three");
+    const { gsap } = await import("gsap");
+    if (disposed) return;
+
+    let renderer: InstanceType<typeof THREE.WebGLRenderer>;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    } catch {
+      setUnsupported(true);
+      return;
+    }
+    const HEIGHT = 380;
+    const width = host.clientWidth || 600;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(width, HEIGHT);
+    host.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(45, width / HEIGHT, 0.1, 100);
+    camera.up.set(0, 0, 1);
+    camera.position.set(0, -8, 7);
+    camera.lookAt(0, 0, 0);
+
+    const grid = new THREE.GridHelper(14, 28, 0x334155, 0x1e293b);
+    grid.rotation.x = Math.PI / 2; // GridHelper is XZ by default; lay it on the XY plane
+    scene.add(grid);
+
+    const group = new THREE.Group();
+    scene.add(group);
+    const sway = gsap.to(group.rotation, { z: 0.18, duration: 6, yoyo: true, repeat: -1, ease: "sine.inOut" });
+
+    let travel: gsap.core.Tween | undefined;
+    const marker = new THREE.Mesh(new THREE.SphereGeometry(0.14, 16, 16), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+    scene.add(marker);
+
+    const makeLabel = (text: string) => {
+      const c = document.createElement("canvas");
+      c.width = 256; c.height = 64;
+      const g = c.getContext("2d")!;
+      g.font = "600 28px sans-serif";
+      g.fillStyle = "#e2e8f0";
+      g.textAlign = "center";
+      g.fillText(text, 128, 40);
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), transparent: true }));
+      sprite.scale.set(2, 0.5, 1);
+      return sprite;
+    };
+
+    const clearGroup = () => {
+      travel?.kill();
+      for (const child of [...group.children]) {
+        group.remove(child);
+        child.traverse((obj) => {
+          const m = obj as unknown as { geometry?: { dispose(): void }; material?: { map?: { dispose(): void }; dispose(): void } };
+          m.geometry?.dispose();
+          m.material?.map?.dispose();
+          m.material?.dispose();
+        });
+      }
+    };
+
+    const rebuild: Scene3D["rebuild"] = (option, cities) => {
+      clearGroup();
+      const names = [option.legs[0].from, ...option.legs.map((l) => l.to)];
+      const pts = names.map((n) => cities[n]).filter(Boolean);
+      if (pts.length < 2) return;
+
+      // Equirectangular projection fitted to the visible area.
+      const lat0 = pts.reduce((s, p) => s + p.lat, 0) / pts.length;
+      const lon0 = pts.reduce((s, p) => s + p.lon, 0) / pts.length;
+      const k = Math.cos((lat0 * Math.PI) / 180);
+      const xs = pts.map((p) => (p.lon - lon0) * k);
+      const ys = pts.map((p) => p.lat - lat0);
+      const spanX = Math.max(...xs) - Math.min(...xs) || 1;
+      const spanY = Math.max(...ys) - Math.min(...ys) || 1;
+      const scale = Math.min(10 / spanX, 5 / spanY);
+      const pos = names.map((n) => {
+        const p = cities[n];
+        return new THREE.Vector3((p.lon - lon0) * k * scale, (p.lat - lat0) * scale, 0);
+      });
+
+      pos.forEach((p, i) => {
+        const node = new THREE.Mesh(new THREE.SphereGeometry(0.14, 16, 16), new THREE.MeshBasicMaterial({ color: 0xe2e8f0 }));
+        node.position.copy(p);
+        const label = makeLabel(names[i]);
+        label.position.set(p.x, p.y, 0.55);
+        group.add(node, label);
+      });
+
+      const journey: InstanceType<typeof THREE.Vector3>[] = [];
+      option.legs.forEach((leg, i) => {
+        const a = pos[i];
+        const b = pos[i + 1];
+        const dist = a.distanceTo(b);
+        const lift = leg.mode === "flight" ? dist * 0.35 : dist * 0.08;
+        const ctrl = a.clone().add(b).multiplyScalar(0.5).add(new THREE.Vector3(0, 0, lift));
+        const curve = new THREE.QuadraticBezierCurve3(a, ctrl, b);
+        const points = curve.getPoints(56);
+        const line = new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints(points),
+          new THREE.LineBasicMaterial({ color: new THREE.Color(MODE_COLOR[leg.mode] ?? "#ffffff") }),
+        );
+        group.add(line);
+        journey.push(...points);
+      });
+
+      // Drive the marker along the whole journey.
+      const progress = { t: 0 };
+      travel = gsap.to(progress, {
+        t: 1, duration: 3 + option.legs.length * 2, ease: "none", repeat: -1,
+        onUpdate: () => {
+          const idx = Math.min(journey.length - 1, Math.floor(progress.t * (journey.length - 1)));
+          marker.position.copy(journey[idx]);
+          marker.position.applyEuler(group.rotation); // follow the swaying group
+        },
+      });
+    };
+
+    // FPS probe
+    let frames = 0;
+    let last = performance.now();
+    let raf = 0;
+    const loop = (now: number) => {
+      raf = requestAnimationFrame(loop);
+      renderer.render(scene, camera);
+      frames++;
+      if (now - last >= 1000) {
+        const value = Math.round((frames * 1000) / (now - last));
+        setFps(value);
+        (window as unknown as { __travelFps?: number }).__travelFps = value;
+        frames = 0;
+        last = now;
+      }
+    };
+    raf = requestAnimationFrame(loop);
+
+    const ro = new ResizeObserver(() => {
+      if (!host.clientWidth) return;
+      renderer.setSize(host.clientWidth, HEIGHT);
+      camera.aspect = host.clientWidth / HEIGHT;
+      camera.updateProjectionMatrix();
+    });
+    ro.observe(host);
+
+    scene3d = {
+      rebuild,
+      dispose() {
+        cancelAnimationFrame(raf);
+        ro.disconnect();
+        sway.kill();
+        clearGroup();
+        renderer.dispose();
+        renderer.domElement.remove();
+      },
+    };
+    scene3d.rebuild(props.option, props.cities);
+  });
+
+  // Re-draw whenever the selected option changes.
+  createEffect(() => {
+    const option = props.option;
+    const cities = props.cities;
+    scene3d?.rebuild(option, cities);
+  });
+
+  onCleanup(() => {
+    disposed = true;
+    scene3d?.dispose();
+  });
+
+  return (
+    <div class="overflow-hidden rounded-lg border border-slate-800 bg-slate-900/50">
+      <div class="relative">
+        <div ref={host} class="h-[380px] w-full" data-testid="route-3d" />
+        <Show when={unsupported()}>
+          <p class="absolute inset-0 grid place-items-center text-sm text-slate-400">WebGL is not available in this browser.</p>
+        </Show>
+        <span class="absolute right-2 top-2 rounded bg-slate-950/70 px-2 py-0.5 text-[11px] text-slate-400" data-testid="fps">
+          {fps()} FPS
+        </span>
+      </div>
+      <div class="flex flex-wrap gap-3 border-t border-slate-800 px-3 py-2 text-xs text-slate-400">
+        <For each={Object.entries(MODE_COLOR)}>
+          {([mode, color]) => (
+            <span class="flex items-center gap-1">
+              <span class="inline-block h-2 w-2 rounded-full" style={{ background: color }} />
+              {mode}
+            </span>
+          )}
+        </For>
+      </div>
+    </div>
+  );
+}
+EOF
+
+# 11. Fix duplicate route_searches_pending series in grafana/dashboards/travel.json
+python3 - << 'EOF'
+import json
+p = "grafana/dashboards/travel.json"
+with open(p, "r", encoding="utf-8") as f:
+    data = json.load(f)
+for panel in data.get("panels", []):
+    if panel.get("id") == 8:
+        for t in panel.get("targets", []):
+            t["expr"] = "max(route_searches_pending)"
+with open(p, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+EOF
+
+# 12. Create missing project files
+cat << 'EOF' > .env.example
+PORT=3000
+WORKER_METRICS_PORT=3100
+WEB_URL=http://localhost:3001
+API_URL=http://localhost:3000
+JWT_SECRET=dev-only-secret-change-me-at-least-32-chars
+DATABASE_URL=postgres://travel:travel@localhost:5432/travel
+REDIS_URL=redis://localhost:6379
+KAFKA_BROKERS=localhost:9092
+
+# Optional GitHub OAuth2
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=
+
+# Scraper & benchmarking toggles
+ENABLE_SCRAPER=true
+SCRAPER_BASE_URL=http://localhost:3000
+ROUTE_CACHE_TTL=300
+DISABLE_CACHE=false
+EOF
+
+cat << 'EOF' > .gitignore
+node_modules/
+.env
+apps/*/.env
+apps/web/.output/
+apps/web/.vinxi/
+apps/api/drizzle/
+bench/results/*.json
+!bench/results/.gitkeep
+EOF
+
+touch bench/results/.gitkeep
+
+cat << 'EOF' > bench/k6/load.js
+import http from "k6/http";
+import { check, sleep } from "k6";
+import { Trend } from "k6/metrics";
+
+const API = __ENV.API_URL || "http://localhost:3000";
+const LABEL = __ENV.LABEL || "cache";
+const DATE_POOL = Number(__ENV.DATE_POOL || 5);
+const CITIES = ["Mumbai", "Pune", "Solapur", "Hyderabad", "Bengaluru", "Chennai", "Delhi", "Jaipur", "Ahmedabad", "Kolkata", "Goa", "Nagpur"];
+
+const e2eRouteMs = new Trend("e2e_route_ms", true);
+
+export const options = {
+  scenarios: {
+    load: {
+      executor: "ramping-vus",
+      startVUs: 1,
+      stages: [
+        { duration: "15s", target: 10 },
+        { duration: "30s", target: 25 },
+        { duration: "15s", target: 0 },
+      ],
+    },
+  },
+};
+
+export function setup() {
+  const email = `k6+${Date.now()}@example.com`;
+  const res = http.post(
+    `${API}/auth/register`,
+    JSON.stringify({ email, password: "k6-benchmark-password" }),
+    { headers: { "Content-Type": "application/json" } },
+  );
+  check(res, { "registered test user": (r) => r.status === 200 });
+  return { token: res.json("token") };
+}
+
+export default function (data) {
+  const i = Math.floor(Math.random() * CITIES.length);
+  let j = Math.floor(Math.random() * CITIES.length);
+  if (j === i) j = (i + 1) % CITIES.length;
+
+  const dayOffset = 1 + Math.floor(Math.random() * DATE_POOL);
+  const date = new Date(Date.now() + dayOffset * 86400_000).toISOString().slice(0, 10);
+  const headers = { "Content-Type": "application/json", Authorization: `Bearer ${data.token}` };
+
+  const t0 = Date.now();
+  const searchRes = http.post(
+    `${API}/routes/search`,
+    JSON.stringify({
+      origin: CITIES[i],
+      destination: CITIES[j],
+      date,
+      weights: { time: 0.4, cost: 0.35, co2: 0.15, transfers: 0.1 },
+    }),
+    { headers, tags: { name: "search" } },
+  );
+
+  check(searchRes, { "search accepted": (r) => r.status === 200 || r.status === 202 });
+
+  if (searchRes.status === 200) {
+    e2eRouteMs.add(Date.now() - t0);
+  } else if (searchRes.status === 202) {
+    const id = searchRes.json("searchId");
+    for (let k = 0; k < 60; k++) {
+      sleep(0.25);
+      const poll = http.get(`${API}/routes/${id}`, { headers, tags: { name: "poll" } });
+      if (poll.status === 200 && poll.json("status") === "done") {
+        e2eRouteMs.add(Date.now() - t0);
+        break;
+      }
+      if (poll.json("status") === "failed") break;
+    }
+  }
+  sleep(0.2);
+}
+
+export function handleSummary(data) {
+  return {
+    [`bench/results/k6-${LABEL}.json`]: JSON.stringify(data, null, 2),
+  };
+}
+EOF
+
+cat << 'EOF' > bench/lighthouse.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+URL="${1:?Usage: bash bench/lighthouse.sh <deployed-url>}"
+mkdir -p bench/results
+
+npx --yes lighthouse "$URL" \
+  --output=json \
+  --output-path=bench/results/lighthouse.json \
+  --chrome-flags="--headless --no-sandbox" \
+  --only-categories=performance
+EOF
+chmod +x bench/lighthouse.sh
+
+cat << 'EOF' > .github/workflows/deploy.yml
+name: CI & Deploy Web
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile || bun install
+      - run: bun run typecheck
+      - run: bun run test
+
+  deploy-web:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: bun install
+      - name: Build and deploy SolidStart to Cloudflare Workers
+        working-directory: apps/web
+        env:
+          VITE_API_URL: ${{ vars.API_URL }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          bun run build
+          npx wrangler deploy
+EOF
+
+cat << 'EOF' > scripts/push-to-github.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_URL="${1:?Usage: bash scripts/push-to-github.sh <repo-url>}"
+if [ ! -d .git ]; then
+  git init -b main
+  git add .
+  git commit -m "Initial commit: Real-Time AI Travel Intelligence Platform"
+fi
+git remote remove origin 2>/dev/null || true
+git remote add origin "$REPO_URL"
+git push -u origin main
+EOF
+chmod +x scripts/push-to-github.sh
+
+# Run typecheck & unit tests if Bun + dependencies are installed
+if command -v bun >/dev/null 2>&1 && [ -d "node_modules" ]; then
+  bun run typecheck
+  bun run test
+fi
+
+# Package into ../ai-travel-intelligence-fixed.zip
+PARENT_DIR="$(dirname "$(pwd)")"
+DIR_NAME="$(basename "$(pwd)")"
+OUT_ZIP="${PARENT_DIR}/ai-travel-intelligence-fixed.zip"
+rm -f "$OUT_ZIP"
+
+if command -v zip >/dev/null 2>&1; then
+  (cd "$PARENT_DIR" && zip -rq "$OUT_ZIP" "$DIR_NAME" -x "*/node_modules/*" "*/.git/*" "*/.output/*" "*/.vinxi/*")
+else
+  python3 - "$PARENT_DIR" "$DIR_NAME" "$OUT_ZIP" << 'PYEOF'
+import os, sys, zipfile
+parent, name, out_zip = sys.argv[1], sys.argv[2], sys.argv[3]
+skip = {"node_modules", ".git", ".output", ".vinxi"}
+with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+    root = os.path.join(parent, name)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in skip]
+        for fn in filenames:
+            full = os.path.join(dirpath, fn)
+            zf.write(full, os.path.relpath(full, parent))
+PYEOF
+fi
+
+echo "Done! Created: $OUT_ZIP"

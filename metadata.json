@@ -1,0 +1,6 @@
+{
+  "name": "Wayline",
+  "description": "Real-time multi-modal AI travel intelligence platform comparing flights, trains, buses, and taxis with Pareto-optimal routing and 3D spatial preview.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
